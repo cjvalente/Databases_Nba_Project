@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NBA Database Explorer</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>NBA Database Explorer</h1>
+    <p>Search teams and players, view career histories, find overlaps, and record trades, drafts and signings.</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Team lookup</h2>
+      <div id="teamCombo"></div>
+      <div class="btn-row">
+        <button id="btnDetails" disabled>Team details</button>
+        <button id="btnRoster" disabled>Current roster</button>
+        <button id="btnAlumni" disabled>All-time players</button>
+        <button id="btnDivision" disabled>Division teams</button>
+        <button id="btnAllTeams" class="secondary">All teams</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Player search</h2>
+      <div class="row">
+        <input id="playerQuery" type="text" placeholder="Name, e.g. Giannis" maxlength="60">
+        <select id="playerPos">
+          <option value="">Any position</option>
+          <option>PG</option><option>SG</option><option>SF</option>
+          <option>PF</option><option>C</option>
+        </select>
+        <button id="btnPlayers">Search</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Team overlap finder</h2>
+      <p class="hint">Players who played for every selected team at any point in their career.</p>
+      <div id="overlapCombos"></div>
+      <div class="btn-row">
+        <button id="btnAddTeam" class="secondary">+ Add team</button>
+        <button id="btnOverlap">Find players</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Transactions (admin)</h2>
+      <p class="hint">Trades, drafts, signings and releases. Enter the admin key set in the ADMIN_TOKEN environment variable.</p>
+      <div class="row">
+        <input id="adminKey" type="password" placeholder="Admin key" autocomplete="off">
+        <button id="btnUnlock">Unlock</button>
+      </div>
+      <div id="txTabs" class="btn-row" hidden>
+        <button class="secondary tab" data-tab="trade">Trade</button>
+        <button class="secondary tab" data-tab="draft">Draft player</button>
+        <button class="secondary tab" data-tab="sign">Sign player</button>
+        <button class="secondary tab" data-tab="release">Release player</button>
+      </div>
+      <div id="txPanel"></div>
+      <div id="txMsg" class="status" role="status"></div>
+    </section>
+
+    <section class="card results">
+      <h2 id="resultsTitle">Results</h2>
+      <div id="status" class="status" role="status"></div>
+      <div id="results"><p class="hint">Pick a team or search for a player to get started.</p></div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+  <script src="transactions.js"></script>
+</body>
+</html>
