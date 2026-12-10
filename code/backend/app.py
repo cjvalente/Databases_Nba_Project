@@ -1,22 +1,36 @@
 import os
 import re
-import hmac
+import time
+import secrets
 from contextlib import contextmanager
 from datetime import date
 from functools import wraps
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory, session, g
 from werkzeug.exceptions import HTTPException
+from werkzeug.security import generate_password_hash, check_password_hash
 import mysql.connector
 
 app = Flask(__name__, static_folder="static", static_url_path="")
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)   # set SECRET_KEY to keep logins across restarts
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=8 * 3600,
+)
 
 ROSTER_TYPE = os.environ.get("ROSTER_TYPE", "ACTIVE")
 MAX_ROSTER = int(os.environ.get("MAX_ROSTER", "15"))
 STATS_SEASON = os.environ.get("STATS_SEASON", "2026-27")
-POSITIONS = {"PG": 1, "SG": 2, "SF": 3, "PF": 4, "C": 5}   # position -> role_id
-PLAYER_ROLE = "a.role_id BETWEEN 1 AND 5"                    # role ids 1-5 are the player roles
+POSITIONS = {"PG": 1, "SG": 2, "SF": 3, "PF": 4, "C": 5}      # position -> role_id
+PLAYER_ROLE = "a.role_id BETWEEN 1 AND 5"                       # role ids 1-5 are the player roles
 NAME_RE = re.compile(r"^[\w'’.\- ]+$")
+USER_RE = re.compile(r"^[A-Za-z0-9_.-]{3,30}$")
+SEASON_RE = re.compile(r"^\d{4}-\d{2}$")
+STAT_COLS = {"ppg": "s.ppg", "rpg": "s.rpg", "apg": "s.apg"}    # whitelist for the leaders query
+
+DUMMY_HASH = generate_password_hash("not-a-real-password")      # makes unknown users cost the same time
+FAILS = {}                                                       # (ip, username) -> failure timestamps
 
 
 # ------------------------------------------------------------------ plumbing
@@ -76,7 +90,7 @@ def handle_api_error(e):
 @app.errorhandler(mysql.connector.IntegrityError)
 def handle_integrity_error(e):
     app.logger.warning("Integrity error: %s", e)
-    return jsonify(error="That change breaks a database rule (duplicate or invalid value)."), 409
+    return jsonify(error="That change breaks a database rule (duplicate, invalid value, or related records exist)."), 409
 
 
 @app.errorhandler(Exception)
@@ -87,17 +101,90 @@ def handle_error(e):
     return jsonify(error="Something went wrong on the server."), 500
 
 
-def require_admin(fn):
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        token = os.environ.get("ADMIN_TOKEN")
-        if not token:
-            raise ApiError("Admin actions are disabled. Set ADMIN_TOKEN and restart the server.", 503)
-        supplied = request.headers.get("X-Admin-Key", "")
-        if not hmac.compare_digest(supplied.encode(), token.encode()):
-            raise ApiError("Wrong or missing admin key.", 403)
-        return fn(*args, **kwargs)
-    return wrapper
+# ----------------------------------------------------------------- auth
+def require_role(*roles):
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            uid = session.get("uid")
+            if not uid:
+                raise ApiError("Please log in.", 401)
+            user = query("SELECT user_id, username, role FROM users WHERE user_id = %s", (uid,), one=True)
+            if user is None:
+                session.clear()
+                raise ApiError("Please log in.", 401)
+            if user["role"] not in roles:
+                raise ApiError("You do not have permission to do that.", 403)
+            g.user = user
+            return fn(*args, **kwargs)
+        return wrapper
+    return deco
+
+
+def too_many_failures(key):
+    now = time.time()
+    recent = [t for t in FAILS.get(key, []) if now - t < 300]
+    FAILS[key] = recent
+    return len(recent) >= 5
+
+
+def start_session(user_id):
+    session.clear()                      # new session on login (prevents session fixation)
+    session["uid"] = user_id
+    session.permanent = True
+
+
+@app.route("/api/me")
+def me():
+    user = None
+    if session.get("uid"):
+        user = query("SELECT user_id, username, role FROM users WHERE user_id = %s", (session["uid"],), one=True)
+    return jsonify(user=user, season=STATS_SEASON)
+
+
+@app.route("/api/register", methods=["POST"])
+def register():
+    d = body_json()
+    username = need_text(d, "username", "Username", 30, pattern=USER_RE)
+    password = d.get("password")
+    if not isinstance(password, str) or not 8 <= len(password) <= 128:
+        raise ApiError("Password must be 8 to 128 characters.")
+    try:
+        with transaction() as cur:
+            cur.execute("INSERT INTO users (username, password_hash, role) VALUES (%s, %s, 'viewer')",
+                        (username, generate_password_hash(password)))
+            uid = cur.lastrowid
+    except mysql.connector.IntegrityError:
+        raise ApiError("That username is already taken.", 409)
+    start_session(uid)
+    return jsonify(user={"user_id": uid, "username": username, "role": "viewer"}), 201
+
+
+@app.route("/api/login", methods=["POST"])
+def login():
+    d = body_json()
+    username = need_text(d, "username", "Username", 30)
+    password = d.get("password")
+    if not isinstance(password, str) or not password or len(password) > 128:
+        raise ApiError("Enter your password.")
+    key = (request.remote_addr, username.lower())
+    if too_many_failures(key):
+        raise ApiError("Too many failed attempts. Wait a few minutes and try again.", 429)
+    row = query("SELECT user_id, username, password_hash, role FROM users WHERE username = %s",
+                (username,), one=True)
+    ok = check_password_hash(row["password_hash"] if row else DUMMY_HASH, password)
+    if not row or not ok:
+        FAILS.setdefault(key, []).append(time.time())
+        raise ApiError("Wrong username or password.", 401)
+    FAILS.pop(key, None)
+    start_session(row["user_id"])
+    return jsonify(user={"user_id": row["user_id"], "username": row["username"], "role": row["role"]})
+
+
+@app.route("/api/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return jsonify(ok=True)
 
 
 # ------------------------------------------------------------ input checking
@@ -182,19 +269,44 @@ def id_list(d, key):
     return out
 
 
-def read_new_player(d):
+def read_new_player(d, birth_required=True):
     pos = (need_text(d, "position", "Position", 2) or "").upper()
     if pos not in POSITIONS:
         raise ApiError("Position must be PG, SG, SF, PF or C.")
     return {
         "first": need_text(d, "first_name", "First name", pattern=NAME_RE),
         "last": need_text(d, "last_name", "Last name", pattern=NAME_RE),
-        "birth": need_date(d, "birth_date", "Birth date"),
+        "birth": need_date(d, "birth_date", "Birth date", required=birth_required),
         "height": need_num(d, "height_cm", "Height (cm)", 150, 250),
         "weight": need_num(d, "weight_kg", "Weight (kg)", 40, 200),
         "position": pos,
         "country": need_text(d, "country", "Country", required=False),
     }
+
+
+def read_draft_info(d, birth):
+    """Optional draft year/round/pick; all three or none."""
+    year = need_int(d, "draft_year", "Draft year", lo=1947, hi=date.today().year, required=False)
+    rnd = need_int(d, "draft_round", "Draft round", lo=1, hi=2, required=False)
+    pick = need_int(d, "draft_pick", "Overall pick", lo=1, hi=60, required=False)
+    if year is None and rnd is None and pick is None:
+        return None, None, None
+    if year is None or rnd is None or pick is None:
+        raise ApiError("Enter the draft year, round and pick together (or leave all three empty).")
+    if rnd == 1 and pick > 30:
+        raise ApiError("Round 1 picks are numbered 1-30.")
+    if rnd == 2 and pick < 31:
+        raise ApiError("Round 2 picks are numbered 31-60.")
+    if birth and year - birth.year < 18:
+        raise ApiError("A drafted player must be at least 18 in the draft year.")
+    return year, rnd, pick
+
+
+def season_arg():
+    s = request.args.get("season", STATS_SEASON).strip()
+    if not SEASON_RE.match(s):
+        raise ApiError("Season must look like 2026-27.")
+    return s
 
 
 # ------------------------------------------------------ transaction helpers
@@ -220,14 +332,15 @@ def check_roster_space(cur, team_id, abbr, incoming, outgoing=0):
         raise ApiError(f"{abbr} would have {after} players, over the {MAX_ROSTER}-player limit.", 409)
 
 
-def check_jersey_free(cur, team_id, abbr, jersey):
+def check_jersey_free(cur, team_id, abbr, jersey, exclude_person=0):
     if jersey is None:
         return
     cur.execute(
         f"SELECT p.first_name, p.last_name FROM team_assignment a "
         f"JOIN player p ON p.player_id = a.person_id "
-        f"WHERE a.team_id = %s AND a.end_date IS NULL AND a.jersey_number = %s AND {PLAYER_ROLE}",
-        (team_id, jersey))
+        f"WHERE a.team_id = %s AND a.end_date IS NULL AND a.jersey_number = %s "
+        f"AND a.person_id <> %s AND {PLAYER_ROLE}",
+        (team_id, jersey, exclude_person))
     row = cur.fetchone()
     if row:
         raise ApiError(f"#{jersey} is already worn by {row['first_name']} {row['last_name']} on {abbr}.", 409)
@@ -275,6 +388,40 @@ def lock_current_assignment(cur, pid):
     return rows[0]
 
 
+def sync_player_team(cur, pid):
+    """Keep the redundant player.team_id / jersey_number in step with the open assignment."""
+    cur.execute(
+        f"SELECT a.team_id, a.jersey_number FROM team_assignment a "
+        f"WHERE a.person_id = %s AND a.end_date IS NULL AND {PLAYER_ROLE}", (pid,))
+    row = cur.fetchone()
+    cur.execute("UPDATE player SET team_id = %s, jersey_number = %s WHERE player_id = %s",
+                (row["team_id"], row["jersey_number"], pid) if row else (None, None, pid))
+
+
+def read_stint(d):
+    team_id = need_int(d, "team_id", "Team", lo=1)
+    start = need_date(d, "start_date", "Start date")
+    end = need_date(d, "end_date", "End date", required=False)
+    if end and end < start:
+        raise ApiError("The end date cannot be before the start date.")
+    jersey = need_int(d, "jersey_number", "Jersey number", lo=0, hi=99, required=False)
+    reason = need_text(d, "end_reason", "End reason", 40, required=False) if end else None
+    return team_id, start, end, jersey, reason
+
+
+def check_no_overlap(cur, pid, start, end, exclude_id):
+    cur.execute(
+        "SELECT t.abbreviation, CAST(a.start_date AS CHAR) AS s, CAST(a.end_date AS CHAR) AS e "
+        "FROM team_assignment a JOIN team t ON t.team_id = a.team_id "
+        "WHERE a.person_id = %s AND a.assignment_id <> %s "
+        "AND a.start_date < COALESCE(%s, '9999-12-31') "
+        "AND COALESCE(a.end_date, '9999-12-31') > %s LIMIT 1",
+        (pid, exclude_id, end, start))
+    row = cur.fetchone()
+    if row:
+        raise ApiError(f"That overlaps the {row['abbreviation']} stint ({row['s']} to {row['e'] or 'present'}).", 409)
+
+
 # ------------------------------------------------------------------- pages
 @app.route("/")
 def index():
@@ -311,12 +458,20 @@ def team_detail(team_id):
     """, (team_id,), one=True)
     if row is None:
         return jsonify(error="Team not found."), 404
+    rec = query("""
+        SELECT COUNT(*) AS gp,
+               COALESCE(SUM((home_team_id = %s AND home_score > away_score)
+                         OR (away_team_id = %s AND away_score > home_score)), 0) AS w
+        FROM games WHERE season = %s AND (home_team_id = %s OR away_team_id = %s)
+    """, (team_id, team_id, STATS_SEASON, team_id, team_id), one=True)
+    row["games"] = int(rec["gp"])
+    row["wins"] = int(rec["w"])
+    row["losses"] = row["games"] - row["wins"]
     return jsonify(row)
 
 
 @app.route("/api/teams/<int:team_id>/players")
 def team_players(team_id):
-    """Current roster with season averages, best scorers first."""
     rows = query("""
         SELECT p.player_id, p.first_name, p.last_name, p.position,
                a.jersey_number, p.height_cm, p.weight_kg, p.country,
@@ -334,7 +489,6 @@ def team_players(team_id):
 
 @app.route("/api/teams/<int:team_id>/alumni")
 def team_alumni(team_id):
-    """Everyone who has ever been assigned to this team."""
     rows = query("""
         SELECT p.player_id, p.first_name, p.last_name, p.position, p.country,
                CAST(MIN(a.start_date) AS CHAR) AS first_start,
@@ -349,20 +503,97 @@ def team_alumni(team_id):
     return jsonify(rows)
 
 
+@app.route("/api/teams/<int:team_id>/games")
+def team_games(team_id):
+    season = season_arg()
+    limit = need_int(request.args, "limit", "Limit", 1, 100, required=False) or 15
+    rows = query("""
+        SELECT g.game_id, CAST(g.game_date AS CHAR) AS game_date,
+               IF(g.home_team_id = %s, 'home', 'away') AS side,
+               opp.abbreviation AS opp,
+               IF(g.home_team_id = %s, g.home_score, g.away_score) AS pts_for,
+               IF(g.home_team_id = %s, g.away_score, g.home_score) AS pts_against
+        FROM games g
+        JOIN team opp ON opp.team_id = IF(g.home_team_id = %s, g.away_team_id, g.home_team_id)
+        WHERE g.season = %s AND (g.home_team_id = %s OR g.away_team_id = %s)
+        ORDER BY g.game_date DESC, g.game_id DESC
+        LIMIT %s
+    """, (team_id, team_id, team_id, team_id, season, team_id, team_id, limit))
+    return jsonify(rows)
+
+
+@app.route("/api/standings")
+def standings():
+    season = season_arg()
+    rows = query("""
+        WITH results AS (
+            SELECT home_team_id AS team_id, (home_score > away_score) AS win,
+                   home_score AS pf, away_score AS pa FROM games WHERE season = %s
+            UNION ALL
+            SELECT away_team_id, (away_score > home_score), away_score, home_score
+            FROM games WHERE season = %s
+        ),
+        agg AS (
+            SELECT team_id, SUM(win) AS w, COUNT(*) - SUM(win) AS l,
+                   SUM(pf) AS pf, SUM(pa) AS pa, SUM(win) / COUNT(*) AS pct
+            FROM results GROUP BY team_id
+        )
+        SELECT t.team_id, t.abbreviation, CONCAT(t.city, ' ', t.name) AS team_name,
+               d.name AS division_name,
+               CAST(agg.w AS SIGNED) AS wins, CAST(agg.l AS SIGNED) AS losses,
+               ROUND(agg.pct, 3) AS pct,
+               ROUND((agg.pf - agg.pa) / (agg.w + agg.l), 1) AS diff,
+               RANK() OVER (ORDER BY agg.pct DESC, agg.pf - agg.pa DESC) AS league_rank,
+               RANK() OVER (PARTITION BY t.division_id ORDER BY agg.pct DESC, agg.pf - agg.pa DESC) AS div_rank
+        FROM agg
+        JOIN team t ON t.team_id = agg.team_id
+        JOIN division d ON d.division_id = t.division_id
+        ORDER BY league_rank, t.city
+    """, (season, season))
+    return jsonify(rows)
+
+
 @app.route("/api/divisions")
 def divisions():
-    rows = query("SELECT division_id, name FROM division ORDER BY name")
-    return jsonify(rows)
+    return jsonify(query("SELECT division_id, name FROM division ORDER BY name"))
 
 
 @app.route("/api/divisions/<int:division_id>/teams")
 def division_teams(division_id):
     rows = query("""
         SELECT t.team_id, t.abbreviation, t.city, t.name, t.is_active
-        FROM team t
-        WHERE t.division_id = %s
-        ORDER BY t.city
+        FROM team t WHERE t.division_id = %s ORDER BY t.city
     """, (division_id,))
+    return jsonify(rows)
+
+
+@app.route("/api/leaders")
+def leaders():
+    season = season_arg()
+    col = STAT_COLS.get(request.args.get("stat", "ppg"))
+    if col is None:
+        raise ApiError("Stat must be ppg, rpg or apg.")
+    min_gp = need_int(request.args, "min_gp", "Minimum games", 0, 82, required=False)
+    min_gp = 5 if min_gp is None else min_gp
+    limit = need_int(request.args, "limit", "Limit", 1, 100, required=False) or 25
+    rows = query(f"""
+        WITH ranked AS (
+            SELECT s.player_id, s.games_played, s.ppg, s.rpg, s.apg, a.team_id,
+                   RANK() OVER (ORDER BY {col} DESC) AS league_rank,
+                   RANK() OVER (PARTITION BY a.team_id ORDER BY {col} DESC) AS team_rank
+            FROM player_season_stats s
+            JOIN team_assignment a
+              ON a.person_id = s.player_id AND a.end_date IS NULL AND {PLAYER_ROLE}
+            WHERE s.season = %s AND s.games_played >= %s
+        )
+        SELECT r.league_rank, r.team_rank, p.player_id, p.first_name, p.last_name, p.position,
+               t.abbreviation AS team_abbr, r.games_played, r.ppg, r.rpg, r.apg
+        FROM ranked r
+        JOIN player p ON p.player_id = r.player_id
+        JOIN team t ON t.team_id = r.team_id
+        ORDER BY r.league_rank, p.last_name
+        LIMIT %s
+    """, (season, min_gp, limit))
     return jsonify(rows)
 
 
@@ -392,7 +623,6 @@ def player_search():
 
 @app.route("/api/players/free-agents")
 def free_agents():
-    """Players with no current team assignment."""
     rows = query(f"""
         SELECT p.player_id, p.first_name, p.last_name, p.position, p.country
         FROM player p
@@ -405,16 +635,15 @@ def free_agents():
     return jsonify(rows)
 
 
-@app.route("/api/players/<int:player_id>")
-def player_detail(player_id):
-    row = query("""
+def get_player(pid):
+    return query("""
         SELECT p.player_id, p.first_name, p.last_name,
                CAST(p.birth_date AS CHAR) AS birth_date,
                p.height_cm, p.weight_kg, p.position,
                a.jersey_number,
                p.country, p.draft_year, p.draft_round, p.draft_pick,
                p.is_active,
-               CONCAT(t.city, ' ', t.name) AS team_name, t.abbreviation AS team_abbr,
+               t.team_id, CONCAT(t.city, ' ', t.name) AS team_name, t.abbreviation AS team_abbr,
                s.season AS stats_season, s.games_played, s.ppg, s.rpg, s.apg
         FROM player p
         LEFT JOIN team_assignment a
@@ -423,16 +652,12 @@ def player_detail(player_id):
         LEFT JOIN player_season_stats s
                ON s.player_id = p.player_id AND s.season = %s
         WHERE p.player_id = %s
-    """, (STATS_SEASON, player_id), one=True)
-    if row is None:
-        return jsonify(error="Player not found."), 404
-    return jsonify(row)
+    """, (STATS_SEASON, pid), one=True)
 
 
-@app.route("/api/players/<int:player_id>/history")
-def player_history(player_id):
-    rows = query("""
-        SELECT a.assignment_id, t.abbreviation,
+def get_history(pid):
+    return query("""
+        SELECT a.assignment_id, a.team_id, t.abbreviation,
                CONCAT(t.city, ' ', t.name) AS team_name,
                CAST(a.start_date AS CHAR) AS start_date,
                CAST(a.end_date AS CHAR) AS end_date,
@@ -441,8 +666,87 @@ def player_history(player_id):
         JOIN team t ON t.team_id = a.team_id
         WHERE a.person_id = %s
         ORDER BY a.start_date, a.assignment_id
+    """, (pid,))
+
+
+@app.route("/api/players/<int:player_id>")
+def player_detail(player_id):
+    row = get_player(player_id)
+    if row is None:
+        return jsonify(error="Player not found."), 404
+    return jsonify(row)
+
+
+@app.route("/api/players/<int:player_id>/history")
+def player_history(player_id):
+    return jsonify(get_history(player_id))
+
+
+@app.route("/api/players/<int:player_id>/seasons")
+def player_seasons(player_id):
+    rows = query("""
+        SELECT season, games_played, ppg, rpg, apg
+        FROM player_season_stats WHERE player_id = %s ORDER BY season
     """, (player_id,))
     return jsonify(rows)
+
+
+@app.route("/api/players/<int:player_id>/teammates")
+def player_teammates(player_id):
+    """Everyone who was on the same team at the same time (self-join on overlapping date ranges)."""
+    rows = query("""
+        SELECT p.player_id, p.first_name, p.last_name, p.position,
+               GROUP_CONCAT(DISTINCT t.abbreviation ORDER BY t.abbreviation SEPARATOR ', ') AS teams,
+               CAST(SUM(GREATEST(0, DATEDIFF(
+                   LEAST(COALESCE(a1.end_date, CURDATE()), COALESCE(a2.end_date, CURDATE())),
+                   GREATEST(a1.start_date, a2.start_date)))) AS SIGNED) AS days_together
+        FROM team_assignment a1
+        JOIN team_assignment a2
+          ON a2.team_id = a1.team_id AND a2.person_id <> a1.person_id
+         AND a2.start_date < COALESCE(a1.end_date, '9999-12-31')
+         AND COALESCE(a2.end_date, '9999-12-31') > a1.start_date
+        JOIN player p ON p.player_id = a2.person_id
+        JOIN team t ON t.team_id = a1.team_id
+        WHERE a1.person_id = %s AND a1.role_id BETWEEN 1 AND 5 AND a2.role_id BETWEEN 1 AND 5
+        GROUP BY p.player_id, p.first_name, p.last_name, p.position
+        ORDER BY days_together DESC, p.last_name
+        LIMIT 200
+    """, (player_id,))
+    return jsonify(rows)
+
+
+@app.route("/api/compare")
+def compare():
+    try:
+        ids = list(dict.fromkeys(int(x) for x in request.args.get("ids", "").split(",") if x.strip()))
+    except ValueError:
+        raise ApiError("Invalid player list.")
+    if not 2 <= len(ids) <= 3:
+        raise ApiError("Pick 2 or 3 players to compare.")
+    players = []
+    for pid in ids:
+        p = get_player(pid)
+        if p is None:
+            raise ApiError(f"Player {pid} not found.", 404)
+        players.append({"player": p, "history": get_history(pid)})
+    together = []
+    for i in range(len(ids)):
+        for j in range(i + 1, len(ids)):
+            r = query("""
+                SELECT CAST(COALESCE(SUM(GREATEST(0, DATEDIFF(
+                           LEAST(COALESCE(x.end_date, CURDATE()), COALESCE(y.end_date, CURDATE())),
+                           GREATEST(x.start_date, y.start_date)))), 0) AS SIGNED) AS days,
+                       GROUP_CONCAT(DISTINCT t.abbreviation SEPARATOR ', ') AS teams
+                FROM team_assignment x
+                JOIN team_assignment y ON y.team_id = x.team_id AND y.person_id = %s
+                JOIN team t ON t.team_id = x.team_id
+                WHERE x.person_id = %s
+                  AND x.start_date < COALESCE(y.end_date, '9999-12-31')
+                  AND COALESCE(x.end_date, '9999-12-31') > y.start_date
+                  AND x.role_id BETWEEN 1 AND 5 AND y.role_id BETWEEN 1 AND 5
+            """, (ids[j], ids[i]), one=True)
+            together.append({"a": ids[i], "b": ids[j], "days": r["days"], "teams": r["teams"]})
+    return jsonify(players=players, together=together)
 
 
 @app.route("/api/overlap")
@@ -454,9 +758,8 @@ def overlap():
         return jsonify(error="Invalid team list."), 400
     if not 2 <= len(ids) <= 5:
         return jsonify(error="Pick between 2 and 5 different teams."), 400
-
     marks = ", ".join(["%s"] * len(ids))
-    sql = f"""
+    rows = query(f"""
         SELECT p.player_id, p.first_name, p.last_name,
                GROUP_CONCAT(DISTINCT t.abbreviation ORDER BY t.abbreviation) AS teams
         FROM player p
@@ -466,22 +769,14 @@ def overlap():
         GROUP BY p.player_id, p.first_name, p.last_name
         HAVING COUNT(DISTINCT a.team_id) = %s
         ORDER BY p.last_name, p.first_name
-    """
-    rows = query(sql, tuple(ids) + (len(ids),))
+    """, tuple(ids) + (len(ids),))
     return jsonify(rows)
 
 
 # ------------------------------------------------------ admin transactions
-@app.route("/api/admin/check")
-@require_admin
-def admin_check():
-    return jsonify(ok=True)
-
-
 @app.route("/api/admin/trade", methods=["POST"])
-@require_admin
+@require_role("admin")
 def trade():
-    """Swap players between two teams. players_a leave team A for B; players_b leave B for A."""
     d = body_json()
     team_a = need_int(d, "team_a_id", "Team A", lo=1)
     team_b = need_int(d, "team_b_id", "Team B", lo=1)
@@ -497,8 +792,6 @@ def trade():
     with transaction() as cur:
         info = {team_a: team_row(cur, team_a), team_b: team_row(cur, team_b)}
         moves = [(pid, team_a, team_b) for pid in out_a] + [(pid, team_b, team_a) for pid in out_b]
-
-        # Lock and validate every player before changing anything.
         current = {}
         for pid, src, dst in moves:
             row = lock_current_assignment(cur, pid)
@@ -511,11 +804,9 @@ def trade():
                                f"after the trade date.", 409)
             current[pid] = row
 
-        # Roster limits.
         check_roster_space(cur, team_a, info[team_a]["abbreviation"], len(out_b), len(out_a))
         check_roster_space(cur, team_b, info[team_b]["abbreviation"], len(out_a), len(out_b))
 
-        # Jersey numbers already taken on each destination team (minus players leaving it).
         used = {}
         for tid in (team_a, team_b):
             leaving = {pid for pid, src, _ in moves if src == tid}
@@ -530,7 +821,7 @@ def trade():
             row = current[pid]
             jersey = row["jersey_number"]
             if jersey is not None and jersey in used[dst]:
-                jersey = None                      # number taken: arrive without one
+                jersey = None
             elif jersey is not None:
                 used[dst].add(jersey)
             cur.execute("UPDATE team_assignment SET end_date = %s, end_reason = 'Traded' "
@@ -547,23 +838,17 @@ def trade():
 
 
 @app.route("/api/admin/draft", methods=["POST"])
-@require_admin
+@require_role("admin")
 def draft_player():
-    """A team drafts a new player: creates the player, person and first assignment."""
     d = body_json()
     team_id = need_int(d, "team_id", "Team", lo=1)
     p = read_new_player(d)
-    year = need_int(d, "draft_year", "Draft year", lo=1947, hi=2028)
+    year = need_int(d, "draft_year", "Draft year", lo=1947, hi=date.today().year)
     rnd = need_int(d, "draft_round", "Draft round", lo=1, hi=2)
     pick = need_int(d, "draft_pick", "Overall pick", lo=1, hi=60)
-    if rnd == 1 and pick > 30:
-        raise ApiError("Round 1 picks are numbered 1-30.")
-    if rnd == 2 and pick < 31:
-        raise ApiError("Round 2 picks are numbered 31-60.")
-    if year - p["birth"].year < 18:
-        raise ApiError("A drafted player must be at least 18 in the draft year.")
+    read_draft_info({"draft_year": year, "draft_round": rnd, "draft_pick": pick}, p["birth"])
     jersey = need_int(d, "jersey_number", "Jersey number", lo=0, hi=99, required=False)
-    start = need_date(d, "start_date", "Start date", required=False, allow_future=True) or date.today()
+    start = need_date(d, "start_date", "Start date", required=False) or date.today()
 
     with transaction() as cur:
         team = team_row(cur, team_id)
@@ -584,9 +869,8 @@ def draft_player():
 
 
 @app.route("/api/admin/sign", methods=["POST"])
-@require_admin
+@require_role("admin")
 def sign_player():
-    """Add a player to a team: either an existing free agent or a brand-new undrafted player."""
     d = body_json()
     team_id = need_int(d, "team_id", "Team", lo=1)
     jersey = need_int(d, "jersey_number", "Jersey number", lo=0, hi=99, required=False)
@@ -635,13 +919,11 @@ def sign_player():
 
 
 @app.route("/api/admin/release", methods=["POST"])
-@require_admin
+@require_role("admin")
 def release_player():
-    """End a player's current assignment, making them a free agent."""
     d = body_json()
     pid = need_int(d, "player_id", "Player", lo=1)
-    when = need_date(d, "date", "Release date", required=False, allow_future=True) or date.today()
-
+    when = need_date(d, "date", "Release date", required=False) or date.today()
     with transaction() as cur:
         row = lock_current_assignment(cur, pid)
         if row["start_date"] > when:
@@ -649,8 +931,120 @@ def release_player():
         cur.execute("UPDATE team_assignment SET end_date = %s, end_reason = 'Released' "
                     "WHERE assignment_id = %s", (when, row["assignment_id"]))
         cur.execute("UPDATE player SET team_id = NULL WHERE player_id = %s", (pid,))
-
     return jsonify(message=f"{row['first_name']} {row['last_name']} released by {row['abbreviation']}.")
+
+
+# ---------------------------------------------- admin: edit / delete records
+@app.route("/api/admin/players/<int:pid>", methods=["PUT"])
+@require_role("admin")
+def edit_player(pid):
+    d = body_json()
+    p = read_new_player(d, birth_required=False)
+    year, rnd, pick = read_draft_info(d, p["birth"])
+    active = 1 if d.get("is_active", True) else 0
+    with transaction() as cur:
+        cur.execute("SELECT player_id FROM player WHERE player_id = %s FOR UPDATE", (pid,))
+        if cur.fetchone() is None:
+            raise ApiError("Player not found.", 404)
+        cur.execute("SELECT player_id FROM player WHERE first_name = %s AND last_name = %s "
+                    "AND birth_date <=> %s AND player_id <> %s", (p["first"], p["last"], p["birth"], pid))
+        if cur.fetchone():
+            raise ApiError("Another player already has that name and birth date.", 409)
+        if year is not None:
+            cur.execute("SELECT first_name, last_name FROM player WHERE draft_year = %s "
+                        "AND draft_pick = %s AND player_id <> %s", (year, pick, pid))
+            taken = cur.fetchone()
+            if taken:
+                raise ApiError(f"Pick {pick} of {year} belongs to {taken['first_name']} {taken['last_name']}.", 409)
+        cur.execute(
+            "UPDATE player SET first_name=%s, last_name=%s, birth_date=%s, height_cm=%s, weight_kg=%s, "
+            "position=%s, country=%s, draft_year=%s, draft_round=%s, draft_pick=%s, is_active=%s "
+            "WHERE player_id=%s",
+            (p["first"], p["last"], p["birth"], p["height"], p["weight"], p["position"], p["country"],
+             year, rnd, pick, active, pid))
+        cur.execute("UPDATE person SET first_name = %s, last_name = %s WHERE person_id = %s",
+                    (p["first"], p["last"], pid))
+        cur.execute("UPDATE team_assignment SET role_id = %s WHERE person_id = %s "
+                    "AND role_id BETWEEN 1 AND 5", (POSITIONS[p["position"]], pid))
+    return jsonify(message=f"{p['first']} {p['last']} updated.")
+
+
+@app.route("/api/admin/players/<int:pid>", methods=["DELETE"])
+@require_role("admin")
+def delete_player(pid):
+    force = request.args.get("force") == "1"
+    with transaction() as cur:
+        cur.execute("SELECT first_name, last_name FROM player WHERE player_id = %s FOR UPDATE", (pid,))
+        pl = cur.fetchone()
+        if pl is None:
+            raise ApiError("Player not found.", 404)
+        cur.execute("SELECT COUNT(*) AS n FROM team_assignment WHERE person_id = %s", (pid,))
+        n = cur.fetchone()["n"]
+        if n and not force:
+            raise ApiError(f"{pl['first_name']} {pl['last_name']} has {n} team stint(s) on record.", 409)
+        cur.execute("DELETE FROM team_assignment WHERE person_id = %s", (pid,))
+        cur.execute("DELETE FROM player_season_stats WHERE player_id = %s", (pid,))
+        cur.execute("DELETE FROM player WHERE player_id = %s", (pid,))
+        cur.execute("DELETE FROM person WHERE person_id = %s", (pid,))
+    return jsonify(message=f"{pl['first_name']} {pl['last_name']} deleted.")
+
+
+@app.route("/api/admin/players/<int:pid>/stints", methods=["POST"])
+@require_role("admin")
+def add_stint(pid):
+    team_id, start, end, jersey, reason = read_stint(body_json())
+    with transaction() as cur:
+        cur.execute("SELECT position FROM player WHERE player_id = %s FOR UPDATE", (pid,))
+        pl = cur.fetchone()
+        if pl is None:
+            raise ApiError("Player not found.", 404)
+        role_id = POSITIONS.get(pl["position"])
+        if role_id is None:
+            raise ApiError("Give the player a valid position before adding stints.")
+        team = team_row(cur, team_id)
+        check_no_overlap(cur, pid, start, end, 0)
+        if end is None:
+            check_jersey_free(cur, team_id, team["abbreviation"], jersey, pid)
+        cur.execute(
+            "INSERT INTO team_assignment (person_id, team_id, role_id, start_date, end_date, "
+            "jersey_number, roster_type, end_reason) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            (pid, team_id, role_id, start, end, jersey, ROSTER_TYPE, reason))
+        sync_player_team(cur, pid)
+    return jsonify(message=f"Stint with {team['abbreviation']} added."), 201
+
+
+@app.route("/api/admin/stints/<int:aid>", methods=["PUT"])
+@require_role("admin")
+def edit_stint(aid):
+    team_id, start, end, jersey, reason = read_stint(body_json())
+    with transaction() as cur:
+        cur.execute("SELECT person_id FROM team_assignment WHERE assignment_id = %s FOR UPDATE", (aid,))
+        row = cur.fetchone()
+        if row is None:
+            raise ApiError("Stint not found.", 404)
+        pid = row["person_id"]
+        team = team_row(cur, team_id)
+        check_no_overlap(cur, pid, start, end, aid)
+        if end is None:
+            check_jersey_free(cur, team_id, team["abbreviation"], jersey, pid)
+        cur.execute(
+            "UPDATE team_assignment SET team_id=%s, start_date=%s, end_date=%s, jersey_number=%s, "
+            "end_reason=%s WHERE assignment_id=%s", (team_id, start, end, jersey, reason, aid))
+        sync_player_team(cur, pid)
+    return jsonify(message="Stint updated.")
+
+
+@app.route("/api/admin/stints/<int:aid>", methods=["DELETE"])
+@require_role("admin")
+def delete_stint(aid):
+    with transaction() as cur:
+        cur.execute("SELECT person_id FROM team_assignment WHERE assignment_id = %s FOR UPDATE", (aid,))
+        row = cur.fetchone()
+        if row is None:
+            raise ApiError("Stint not found.", 404)
+        cur.execute("DELETE FROM team_assignment WHERE assignment_id = %s", (aid,))
+        sync_player_team(cur, row["person_id"])
+    return jsonify(message="Stint deleted.")
 
 
 if __name__ == "__main__":
