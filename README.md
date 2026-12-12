@@ -140,7 +140,7 @@ USE NBA;
 
 Create database based on this ERD:    
 
-!['Image']("image.png")
+![ERD](image.png)
 
 
 team_assignment has a CHECK constraint on roster_type. Check which values it allows and use one of them in the next step:  
